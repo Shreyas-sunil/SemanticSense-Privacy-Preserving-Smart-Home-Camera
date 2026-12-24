@@ -40,19 +40,21 @@ TREND_WINDOW = 4                  # Motion trend window
 RESP_WINDOW = 10                  # Responsiveness window
 
 OCCUPANCY_THRESHOLD = 8
-STAND_CY = 70                     # Centroid threshold for standing
-SIT_CY = 110                      # Centroid threshold for sitting
+# Rows of the 240 x 176 preview image. Calibrate both for the camera position.
+STAND_CY = 70                     # Centroid above this row: standing
+SIT_CY = 110                      # Centroid above this row: sitting
 
 MOTION_ALPHA = 0.4                # EMA smoothing factor
 
 FALL_SPIKE = 85                   # Sudden motion spike threshold
-UNRESPONSIVE_TIME = 20            # Seconds of inactivity
+UNRESPONSIVE_TIME = 20            # Seconds without motion before the alert
+ABSENT_TIME = 600                 # Seconds without motion before the room counts as empty
 
 # =========================================================
 # STATE VARIABLES
 # =========================================================
 
-prev_frame = None
+prev_sample = None
 
 motion_hist = []
 centroid_hist = []
@@ -79,8 +81,6 @@ sock = pool.socket(pool.AF_INET, pool.SOCK_DGRAM)
 # =========================================================
 
 pycam = adafruit_pycamera.PyCamera()
-pycam.mode = 0                   # Grayscale
-pycam.resolution = 1             # 320 × 240
 pycam.effect = 2                 # Black & White
 pycam.led_level = 0              # LED off (privacy)
 pycam.tone(1000, 0.05)
@@ -88,6 +88,22 @@ pycam.tone(1000, 0.05)
 # =========================================================
 # LOW-LEVEL SIGNAL EXTRACTION
 # =========================================================
+
+def sample_frame(frame):
+    """
+    Copies every SUBSAMPLE_STEP-th pixel as brightness (0 to 252).
+
+    The camera reuses its buffer, so the previous frame is gone after the next capture and a copy
+    is needed. Pixels are RGB565 with swapped bytes; the six green bits stand for brightness.
+    """
+    out = bytearray()
+    for y in range(0, frame.height, SUBSAMPLE_STEP):
+        for x in range(0, frame.width, SUBSAMPLE_STEP):
+            p = frame[x, y]
+            p = ((p & 0xFF) << 8) | (p >> 8)
+            out.append(((p >> 5) & 0x3F) << 2)
+    return out
+
 
 def frame_difference(a, b):
     """
@@ -102,13 +118,7 @@ def frame_difference(a, b):
     I_(t−1)(x,y)  = pixel intensity at previous frame
     N             = number of sampled pixels
     """
-    s = 0
-    n = 0
-    for y in range(0, a.height, SUBSAMPLE_STEP):
-        for x in range(0, a.width, SUBSAMPLE_STEP):
-            s += abs(a[x, y] - b[x, y])
-            n += 1
-    return s // n if n else 0
+    return sum(abs(p - q) for p, q in zip(a, b)) // max(1, len(a))
 
 
 def normalize_motion(v):
@@ -147,7 +157,7 @@ def smooth_motion(v):
     return int(motion_smooth)
 
 
-def centroid_y(frame):
+def centroid_y(sample, columns):
     """
     Vertical Intensity Centroid
 
@@ -158,12 +168,10 @@ def centroid_y(frame):
     Used as a geometric proxy for posture estimation.
     """
     w = p = 0
-    for y in range(0, frame.height, SUBSAMPLE_STEP):
-        for x in range(0, frame.width, SUBSAMPLE_STEP):
-            val = frame[x, y]
-            if val > 20:                 # Noise threshold
-                w += y * val
-                p += val
+    for i, val in enumerate(sample):
+        if val > 20:                     # Noise threshold
+            w += (i // columns) * SUBSAMPLE_STEP * val
+            p += val
     return w // p if p else None
 
 # =========================================================
@@ -241,6 +249,19 @@ def fatigue_state(hist, posture_hist):
     return "LOW"
 
 
+def safety_state(motion, post, last_active, now):
+    """
+    UNRESPONSIVE means: somebody was seen moving, and has been still for UNRESPONSIVE_TIME.
+    A room where nothing ever moved, or that has been still for ABSENT_TIME, counts as empty.
+    A sleeping person looks the same as an empty room, so this is not a safety alarm.
+    """
+    if motion > FALL_SPIKE and post == "LYING":
+        return "FALL_RISK"
+    if last_active is not None and UNRESPONSIVE_TIME < now - last_active < ABSENT_TIME:
+        return "UNRESPONSIVE"
+    return "NORMAL"
+
+
 def responsiveness(last_active):
     """
     Responsiveness Score
@@ -252,7 +273,7 @@ def responsiveness(last_active):
     where:
     Δt = time since last detected activity
     """
-    if not last_active:
+    if last_active is None:
         return 0
     dt = time.monotonic() - last_active
     return max(0, 100 - int(dt * 5))
@@ -293,8 +314,11 @@ while True:
     frame = pycam.continuous_capture()
     pycam.blit(frame)
 
-    if prev_frame:
-        raw = frame_difference(frame, prev_frame)
+    sample = sample_frame(frame)
+    columns = (frame.width + SUBSAMPLE_STEP - 1) // SUBSAMPLE_STEP
+
+    if prev_sample is not None:
+        raw = frame_difference(sample, prev_sample)
         motion = smooth_motion(normalize_motion(raw))
         now = time.monotonic()
 
@@ -302,8 +326,10 @@ while True:
             last_active = now
             if presence_start is None:
                 presence_start = now
+        elif last_active is not None and now - last_active > ABSENT_TIME:
+            presence_start = last_active = None      # the room is empty again
 
-        cy = centroid_y(frame)
+        cy = centroid_y(sample, columns)
         if cy is not None:
             centroid_hist.append(cy)
             centroid_hist = centroid_hist[-20:]
@@ -322,14 +348,10 @@ while True:
         resp = responsiveness(last_active)
         post_tr = posture_transition_rate(posture_hist)
 
-        safety = (
-            "FALL_RISK" if motion > FALL_SPIKE and post == "LYING"
-            else "UNRESPONSIVE" if resp < 30
-            else "NORMAL"
-        )
+        safety = safety_state(motion, post, last_active, now)
 
         env_int = environment_intent(act, affect, fatigue, safety)
-        presence_time = int(now - presence_start) if presence_start else 0
+        presence_time = int(now - presence_start) if presence_start is not None else 0
         confidence = min(100, resp + (10 if post != "UNKNOWN" else 0))
 
         payload = (
@@ -348,10 +370,17 @@ while True:
             f"ENV_INT={env_int}"
         )
 
-        sock.sendto(payload.encode(), (UDP_TARGET_IP, UDP_PORT))
+        try:
+            sock.sendto(payload.encode(), (UDP_TARGET_IP, UDP_PORT))
+        except OSError as e:             # Wi-Fi dropped: keep sensing, try to rejoin
+            print("Send failed:", e)
+            try:
+                wifi.radio.connect(WIFI_SSID, WIFI_PASS)
+            except ConnectionError:
+                pass
         print("TX:", payload)
 
-    prev_frame = frame
+    prev_sample = sample
     gc.collect()
 
     sleep = FRAME_INTERVAL - (time.monotonic() - last_tick)
